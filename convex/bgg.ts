@@ -32,35 +32,145 @@ export type BggPreview = {
   rating: number | null;
 };
 
+/** A bare BGG search hit — what the name search returns before enrichment. */
+export type BggBasic = { bggId: string; name: string; year: string | null };
+
+/** BGG's /thing endpoint takes at most 20 ids per call. */
+export const BGG_PAGE_SIZE = 20;
 /**
- * Search BoardGameGeek by name for the "not in our library yet" results, then
- * enrich the hits with a cover thumbnail + basic details via a single batched
- * `/thing` call. Public; returns [] on any failure so search degrades gracefully
- * to the local catalogue. The full metadata + stored cover happen on import.
+ * Most search hits we hand back. BGG returns every match in one response (no
+ * paging), so a short term can match thousands; past a few hundred nobody is
+ * scrolling, and this keeps the action's response small.
+ */
+const MAX_SEARCH_HITS = 300;
+/** Longest search term we send to BGG — no game title needs more. */
+const MAX_TERM_LENGTH = 100;
+/** A BGG id as BGG issues them: digits only. */
+const BGG_ID = /^\d{1,9}$/;
+
+const bggBasicValidator = v.object({
+  bggId: v.string(),
+  name: v.string(),
+  year: v.union(v.string(), v.null()),
+});
+
+function bggHeaders(): Record<string, string> | null {
+  const token = process.env.BGG_API_TOKEN;
+  if (!token) return null;
+  return { "User-Agent": BGG_USER_AGENT, Authorization: `Bearer ${token}` };
+}
+
+/**
+ * Exact title first, then titles starting with the term, then titles with it
+ * as a whole word, then the rest — each band in BGG's own order. BGG's search
+ * order is close to arbitrary, so without this the game you typed can sit
+ * hundreds of rows down.
+ */
+function rankHits(hits: BggBasic[], term: string): BggBasic[] {
+  const q = term.toLowerCase();
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const word = new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`);
+  const band = (name: string) => {
+    const n = name.toLowerCase();
+    if (n === q) return 0;
+    if (n.startsWith(q)) return 1;
+    if (word.test(n)) return 2;
+    return 3;
+  };
+  return hits
+    .map((h, i) => ({ h, i, b: band(h.name) }))
+    .sort((a, b) => a.b - b.b || a.i - b.i)
+    .map((x) => x.h);
+}
+
+/** One batched /thing call (≤ 20 ids) for covers + basic details. */
+async function enrich(
+  hits: BggBasic[],
+  headers: Record<string, string>,
+): Promise<BggPreview[]> {
+  const details = new Map<string, Omit<BggPreview, "bggId" | "name" | "year">>();
+  if (hits.length > 0) {
+    try {
+      const ids = hits.map((f) => f.bggId).join(",");
+      const thing = await fetch(
+        `https://boardgamegeek.com/xmlapi2/thing?id=${ids}&stats=1`,
+        { headers },
+      );
+      if (thing.ok) {
+        const thingXml = await thing.text();
+        for (const m of thingXml.matchAll(/<item [\s\S]*?<\/item>/g)) {
+          const block = m[0];
+          const id = block.match(/<item[^>]*\bid="(\d+)"/)?.[1];
+          if (!id) continue;
+          const full = parseFullItem(block);
+          const stats = parseItem(block);
+          const thumb = block.match(/<thumbnail>([^<]+)<\/thumbnail>/)?.[1];
+          details.set(id, {
+            thumbUrl: thumb ? decodeEntities(thumb).trim() : (full.imageUrl ?? null),
+            minPlayers: full.minPlayers ?? null,
+            maxPlayers: full.maxPlayers ?? null,
+            minPlayTime: full.minPlayTime ?? null,
+            maxPlayTime: full.maxPlayTime ?? null,
+            rating: stats.rating ?? null,
+          });
+        }
+      }
+    } catch {
+      // details are best-effort — fall back to name/year only
+    }
+  }
+  return hits.map((f) => {
+    const d = details.get(f.bggId);
+    return {
+      ...f,
+      thumbUrl: d?.thumbUrl ?? null,
+      minPlayers: d?.minPlayers ?? null,
+      maxPlayers: d?.maxPlayers ?? null,
+      minPlayTime: d?.minPlayTime ?? null,
+      maxPlayTime: d?.maxPlayTime ?? null,
+      rating: d?.rating ?? null,
+    };
+  });
+}
+
+/**
+ * Search BoardGameGeek by name for the "not in our library yet" results.
+ * Returns the first `enrich` hits with covers + details (one batched /thing
+ * call) plus the bare id/name/year of up to `max` hits in total, so the caller
+ * can page through the rest with `details` without re-running the search.
+ * Public; degrades to an empty result on any failure. The full metadata +
+ * stored cover happen on import.
  */
 export const search = action({
-  args: { term: v.string() },
-  handler: async (ctx, { term }): Promise<BggPreview[]> => {
-    const q = term.trim();
-    if (q.length < 2) return [];
-    const token = process.env.BGG_API_TOKEN;
-    if (!token) return [];
-    const headers = {
-      "User-Agent": BGG_USER_AGENT,
-      Authorization: `Bearer ${token}`,
-    };
+  args: {
+    term: v.string(),
+    /** Hits to return in total (bare). Default 12; capped at MAX_SEARCH_HITS. */
+    max: v.optional(v.number()),
+    /** How many of the first hits to enrich. Default 12; capped at 20. */
+    enrich: v.optional(v.number()),
+  },
+  handler: async (
+    _ctx,
+    args,
+  ): Promise<{ hits: BggPreview[]; more: BggBasic[] }> => {
+    const empty = { hits: [], more: [] };
+    const q = args.term.trim().slice(0, MAX_TERM_LENGTH);
+    if (q.length < 2) return empty;
+    const headers = bggHeaders();
+    if (!headers) return empty;
+    const max = Math.max(1, Math.min(args.max ?? 12, MAX_SEARCH_HITS));
+    const enrichCount = Math.max(0, Math.min(args.enrich ?? 12, BGG_PAGE_SIZE, max));
     try {
-      // 1) Name search → ids + names.
       const res = await fetch(
         `https://boardgamegeek.com/xmlapi2/search?query=${encodeURIComponent(
           q,
         )}&type=boardgame,boardgameexpansion`,
         { headers },
       );
-      if (!res.ok) return [];
+      if (!res.ok) return empty;
       const xml = await res.text();
       const seen = new Set<string>();
-      const found: { bggId: string; name: string; year: string | null }[] = [];
+      const found: BggBasic[] = [];
       for (const m of xml.matchAll(/<item\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/item>/g)) {
         const bggId = m[1];
         if (seen.has(bggId)) continue;
@@ -74,55 +184,38 @@ export const search = action({
           name: decodeEntities(name),
           year: yearRaw && yearRaw !== "0" ? yearRaw : null,
         });
-        if (found.length >= 12) break;
       }
-      if (found.length === 0) return [];
+      // Rank across *all* matches before capping, so a well-known title isn't
+      // cut off just because BGG listed it late.
+      const ranked = rankHits(found, q).slice(0, max);
+      const hits = await enrich(ranked.slice(0, enrichCount), headers);
+      return { hits, more: ranked.slice(enrichCount) };
+    } catch {
+      return empty;
+    }
+  },
+});
 
-      // 2) One batched /thing call for covers + basic details.
-      const details = new Map<
-        string,
-        Omit<BggPreview, "bggId" | "name" | "year">
-      >();
-      try {
-        const ids = found.map((f) => f.bggId).join(",");
-        const thing = await fetch(
-          `https://boardgamegeek.com/xmlapi2/thing?id=${ids}&stats=1`,
-          { headers },
-        );
-        if (thing.ok) {
-          const thingXml = await thing.text();
-          for (const m of thingXml.matchAll(/<item [\s\S]*?<\/item>/g)) {
-            const block = m[0];
-            const id = block.match(/<item[^>]*\bid="(\d+)"/)?.[1];
-            if (!id) continue;
-            const full = parseFullItem(block);
-            const stats = parseItem(block);
-            const thumb = block.match(/<thumbnail>([^<]+)<\/thumbnail>/)?.[1];
-            details.set(id, {
-              thumbUrl: thumb
-                ? decodeEntities(thumb).trim()
-                : (full.imageUrl ?? null),
-              minPlayers: full.minPlayers ?? null,
-              maxPlayers: full.maxPlayers ?? null,
-              minPlayTime: full.minPlayTime ?? null,
-              maxPlayTime: full.maxPlayTime ?? null,
-              rating: stats.rating ?? null,
-            });
-          }
-        }
-      } catch {
-        // details are best-effort — fall back to name/year only
-      }
-
-      return found.map((f) => ({
-        ...f,
-        thumbUrl: details.get(f.bggId)?.thumbUrl ?? null,
-        minPlayers: details.get(f.bggId)?.minPlayers ?? null,
-        maxPlayers: details.get(f.bggId)?.maxPlayers ?? null,
-        minPlayTime: details.get(f.bggId)?.minPlayTime ?? null,
-        maxPlayTime: details.get(f.bggId)?.maxPlayTime ?? null,
-        rating: details.get(f.bggId)?.rating ?? null,
-      }));
+/**
+ * Covers + basic details for the next page of hits from `search` (≤ 20 per
+ * call — one /thing request). The caller already has id/name/year.
+ */
+export const details = action({
+  args: { hits: v.array(bggBasicValidator) },
+  handler: async (_ctx, { hits }): Promise<BggPreview[]> => {
+    // The ids go straight into the BGG URL with our token, so accept only what
+    // a real page from `search` looks like: ≤ 20 hits, numeric ids. Anything
+    // else (comma lists, extra query params) is refused, not trimmed.
+    if (
+      hits.length === 0 ||
+      hits.length > BGG_PAGE_SIZE ||
+      !hits.every((h) => BGG_ID.test(h.bggId))
+    )
+      return [];
+    const headers = bggHeaders();
+    if (!headers) return [];
+    try {
+      return await enrich(hits, headers);
     } catch {
       return [];
     }

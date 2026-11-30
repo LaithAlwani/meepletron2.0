@@ -53,6 +53,7 @@ import type * as lib_gameSearch from "../lib/gameSearch.js";
 import type * as lib_gameSort from "../lib/gameSort.js";
 import type * as lib_media from "../lib/media.js";
 import type * as lib_num from "../lib/num.js";
+import type * as lib_offTopic from "../lib/offTopic.js";
 import type * as lib_pdf from "../lib/pdf.js";
 import type * as lib_pricing from "../lib/pricing.js";
 import type * as lib_prompts from "../lib/prompts.js";
@@ -130,6 +131,7 @@ declare const fullApi: ApiFromModules<{
   "lib/gameSort": typeof lib_gameSort;
   "lib/media": typeof lib_media;
   "lib/num": typeof lib_num;
+  "lib/offTopic": typeof lib_offTopic;
   "lib/pdf": typeof lib_pdf;
   "lib/pricing": typeof lib_pricing;
   "lib/prompts": typeof lib_prompts;

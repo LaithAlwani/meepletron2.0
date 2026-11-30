@@ -73,14 +73,20 @@ function AllBoardgamesInner() {
   const catalogBggIds = new Set(
     results.map((g) => g.bggId).filter((x): x is string => !!x),
   );
-  const { results: bggResults, pending: bggPending } = useBggSearch(
-    searching && !filters.chatOnly ? term : "",
-    catalogBggIds,
-  );
+  const {
+    results: bggResults,
+    pending: bggPending,
+    hasMore: bggHasMore,
+    loadingMore: bggLoadingMore,
+    loadMore: bggLoadMore,
+  } = useBggSearch(searching && !filters.chatOnly ? term : "", catalogBggIds);
 
-  const sentinelRef = useInfiniteScroll(() => loadMore(24), {
-    canLoadMore: status === "CanLoadMore",
-  });
+  // Library pages first; once those run out, BGG's hits 20 at a time.
+  const bggCanLoadMore = status === "Exhausted" && bggHasMore && !bggLoadingMore;
+  const sentinelRef = useInfiniteScroll(
+    () => (status === "CanLoadMore" ? loadMore(24) : bggLoadMore()),
+    { canLoadMore: status === "CanLoadMore" || bggCanLoadMore },
+  );
 
   const loadingFirst = status === "LoadingFirstPage";
 
@@ -193,7 +199,7 @@ function AllBoardgamesInner() {
           )}
 
           <div ref={sentinelRef} aria-hidden className="h-px" />
-          {status === "LoadingMore" && (
+          {(status === "LoadingMore" || bggLoadingMore) && (
             <p className="mt-8 text-center text-sm text-muted">Loading…</p>
           )}
         </CollectionStateProvider>
